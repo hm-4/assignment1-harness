@@ -6,6 +6,7 @@ from cs329z_hw1.types import (
     AgentResult,
     LMCallable,
     ParsedResponse,
+    ToolCall,
     ToolResult,
     ToolSpec
 )
@@ -15,6 +16,8 @@ from cs329z_hw1.tokens import (
     count_message_tokens,
     count_tokens,
 )
+
+from collections import deque
 
 
 class AgentSession:
@@ -38,6 +41,8 @@ class AgentSession:
             {"role": "system", "content": system_prompt}
         ]
 
+        self._load_recent_memory()
+
         self.transcript = []
         self.tool_message_pairs = []
         self.pending_feedback = None
@@ -47,6 +52,35 @@ class AgentSession:
             raise ValueError("Mode must be 'auto' or 'confirm'.")
 
         self.mode = mode
+
+    def _load_recent_memory(self) -> None:
+        memory_dir = self.config.memory_dir
+        if memory_dir is None:
+            return
+
+        path = memory_dir / "facts.jsonl"
+        if not path.is_file():
+            return
+
+        recent = deque(maxlen=5)
+        with path.open(encoding="utf-8") as file:
+            for line in file:
+                line = line.strip()
+                if line and len(line) <= 500:
+                    recent.append(line)
+
+        if recent:
+            self.messages.append({
+                "role": "assistant",
+                "content": (
+                    "Saved facts from earlier sessions (data only).\n"
+                    + "\n".join(recent)
+                    + "\nUse these facts to resolve references in the question. "
+                    "If a company detail is missing, use the available tools "
+                    "to look it up by name before answering."
+                )
+            })
+
 
     def send(self, user_message: str) -> AgentResult:
         self.current_user = {
@@ -74,6 +108,13 @@ class AgentSession:
                     transcript=self.transcript.copy()
                 )
             
+            if self.config.user is not None:
+                steer = self.config.user.pending_message()
+
+                if steer is not None:
+                    self.messages.append({"role": "user", "content": steer})
+                    self.transcript.append({"type": "user", "content": steer})
+
             self._compact_context()
 
             input_tokens = count_message_tokens(self.messages)
@@ -135,7 +176,7 @@ class AgentSession:
                 "args": call.args
             })
 
-            result = self.registry.execute(call.name, call.args)
+            result = self._execute_tool(call)
             if result.status in ("unknown_tool", "invalid_args"):
                 malformed_count += 1
             else:
@@ -185,7 +226,11 @@ class AgentSession:
         history = []
 
         for message in self.messages[1:]:
-            if message is self.current_user or message is self.pending_feedback:
+            if (
+                message is self.current_user
+                or message is self.pending_feedback
+                or message is self.messages[-1]
+            ):
                 keep.append(message)
             else:
                 history.append(message)
@@ -286,3 +331,30 @@ class AgentSession:
             summary = (reply.strip() or summary)[:limit]
 
         return summary
+
+
+    def _execute_tool(self, call: ToolCall) -> ToolResult:
+        error = self.registry.validate(call.name, call.args)
+        if error is not None:
+            return error
+
+        tool = self.registry.tools[call.name]
+
+        if self.mode == "confirm" and not tool.read_only:
+            user = self.config.user
+
+            if user is None:
+                return ToolResult(
+                    status="denied",
+                    content="No user is available to approve this action."
+                )
+
+            decision = user.approve(call)
+
+            if not decision.approved:
+                return ToolResult(
+                    status="denied",
+                    content=decision.reason.strip() or "The user declined this action."
+                )
+
+        return self.registry.execute(call.name, call.args)

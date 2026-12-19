@@ -65,22 +65,47 @@ def render_tools(schemas: list[dict]) -> str:
     if not schemas:
         return "No tools are available. Reply in plain text."
 
-    tools_json = json.dumps(schemas, indent=2, ensure_ascii=False)
+    tools_json = json.dumps(schemas, ensure_ascii=False)
+    names = [schema["name"] for schema in schemas]
+    example = ToolCall("TOOL_NAME", {"PARAMETER_NAME": "VALUE"})
+    guidance = ""
 
-    example = ToolCall(name="TOOL_NAME", args={"PARAMETER_NAME": "VALUE"})
+    if "search_docs" in names and "read_doc" in names:
+        guidance = (
+            "For internal company questions, first request search_docs with a few "
+            "specific keywords. Use read_doc for missing details. Prefer the latest "
+            "applicable policy. Check saved preferences if the question depends on them."
+        )
+        example = ToolCall("search_docs", {"query": "visitor parking", "k": 3})
+
     template = format_tool_call("", example)
 
-    return f"""These are the available tools.
+    if "run_terminal" in names:
+        terminal_example = ToolCall("run_terminal", {"cmd": "wc -l < emails.jsonl"})
+        template += (
+            "\n\nFor email archive calculations, use run_terminal instead. "
+            "The full archive is available in emails.jsonl in your workspace. "
+            "For filters or statistics, use python3 -c and json.loads on each line. "
+            "Send one command now and wait for its output before answering. "
+            "Example for counting all records:\n"
+            + format_tool_call("", terminal_example)
+        )
 
+    return f"""Write ONE message for a Python program that runs a company assistant.
+The program reads your text and performs the action you specify.
+{guidance}
+
+Available actions and their JSON argument schemas
 {tools_json}
 
-To request a tool, reply with exactly one call in this format.
+Choose exactly one response format per turn.
 
+1. Need information or an action? Write a single request like this.
 {template}
 
-Replace the placeholders with the actual tool name and arguments.
-Use the exact parameter names and types listed for that tool.
-Include all required arguments. Use an empty JSON object for no arguments.
-Keep numbers unquoted. Preserve requested text exactly, using JSON escapes.
-Wait for the result before giving an answer based on the tool.
-When giving a final answer, use plain text without tool tags."""
+Use the actual name and arguments for this user. Stop immediately after {CLOSE_TAG}.
+The program will send the result in the next message. Never repeat a request within a reply.
+2. Have the answer? Write just the final answer in plain text. This ends the task.
+
+If you need to check a source, choose format 1 now. A statement of intent or
+a claim that you lack access does not request data. Do not simulate a result."""
