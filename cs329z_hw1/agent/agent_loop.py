@@ -18,6 +18,7 @@ from cs329z_hw1.tokens import (
 )
 
 from collections import deque
+import re
 
 
 class AgentSession:
@@ -99,6 +100,8 @@ class AgentSession:
         malformed_count = 0
         tokens_used = 0
 
+        can_retry_lookup = bool(self.registry.tools)
+
         while turns < self.config.max_turns and malformed_count < 3:
 
             if tokens_used >= self.config.token_budget:
@@ -164,6 +167,37 @@ class AgentSession:
             call = parsed.tool_call
 
             if call is None:
+                text = parsed.text.lower().replace("’", "'")
+                last_sentence = re.split(r"[.!]\s+", text)[-1]
+
+                promises_lookup = re.match(
+                    r"(i'll|i will|i need to|i still need to|let me) "
+                    r"(check|search|look up|read|verify|continue)\b",
+                    last_sentence,
+                )
+
+                if (
+                    can_retry_lookup
+                    and promises_lookup
+                    and "?" not in text
+                    and turns < self.config.max_turns
+                    and tokens_used < self.config.token_budget
+                ):
+                    can_retry_lookup = False
+                    malformed_count = 0
+
+                    self.pending_feedback = {
+                        "role": "user",
+                        "content": (
+                            "You announced a lookup. If you need more information, "
+                            "request one permitted tool now using <tool_call> tags. "
+                            "Otherwise give the answer or explain what prevents it."
+                        ),
+                    }
+
+                    self.messages.append(self.pending_feedback)
+                    continue
+
                 return AgentResult(
                     text=parsed.text or "The model returned an empty reply.",
                     status="done",
@@ -177,6 +211,8 @@ class AgentSession:
             })
 
             result = self._execute_tool(call)
+            if result.status == "denied":
+                can_retry_lookup = False
             if result.status in ("unknown_tool", "invalid_args"):
                 malformed_count += 1
             else:
@@ -337,7 +373,17 @@ class AgentSession:
         error = self.registry.validate(call.name, call.args)
         if error is not None:
             return error
+        
+        if call.name == "run_terminal":
+            cmd = call.args["cmd"]
 
+            for rule in self.config.deny_rules:
+                if re.search(rule, cmd):
+                    return ToolResult(
+                        status="denied",
+                        content="A configured deny rule blocked this command."
+                    )
+                
         tool = self.registry.tools[call.name]
 
         if self.mode == "confirm" and not tool.read_only:
